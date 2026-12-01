@@ -694,8 +694,14 @@ test('brace sequences use signed steps, endpoint padding, and ASCII letters', ()
 
 test('only an unquoted brace sequence in the original pattern expands', () => {
   assert.deepEqual(pluginWords(`{1..'2'} {1\\..3} {1""..3} "{a..b}" {{1,2}..3} '{x}'{a..b}`), [
-    '{1..2}', '{1..3}', '{1..3}', '{a..b}', '{1..3}', '{2..3}', '{x}a', '{x}b',
+    '{1..2}', '{1..3}', '{1..3}', '{a..b}', '1..3', '2..3', '{x}a', '{x}b',
   ])
+})
+
+test('invalid outer sequences and overflowing spans agree with Bash', { skip: !BASH }, () => {
+  assert.ok(BASH)
+  const examples = ['{{1..2}..3}{x,y}', '{{1,2}..3}', '{{1..2}".."3}', '{-1..9223372036854775807..9223372036854775807}']
+  assert.deepEqual(examples.map(pluginWords), bashWords(BASH, examples))
 })
 
 test('here-string data preserves braces without consuming the expansion budget', () => {

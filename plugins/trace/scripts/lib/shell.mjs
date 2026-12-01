@@ -194,7 +194,8 @@ const RB = '\uE002'
 const SEQ = LB + 's'
 const LIST = LB + 'l'
 const sequenceBody = /(?:[a-zA-Z0-9.+-]|\\\n)+}/y
-const BRACE_CHARS = { [LB]: '{', [CM]: ',', [RB]: '}' }
+const DOTS = '\uE003'
+const BRACE_CHARS = { [LB]: '{', [CM]: ',', [RB]: '}', [DOTS]: '..' }
 
 // Shared by all brace expansions in a parse, including nested shell text.
 const braceBudget = () => ({ words: 4096, characters: 8 * 1024 * 1024 })
@@ -224,6 +225,7 @@ function* sequenceTerms(body, budget) {
   if (first < last && step === -(1n << 63n)) return
   const stride = (step < 0n ? -step : step) || 1n
   const distance = first > last ? first - last : last - first
+  if (distance > (1n << 63n) - 1n) return
   const count = distance / stride + 1n
   if (count > budget.words) throw new RangeError(braceLimit)
   const width = [start, end].some(s => /^-?0\d/.test(s)) ? Math.max(start.length, end.length) : 0
@@ -263,6 +265,8 @@ function expandBraces(w, budget, level = 0) {
   for (let i = w.indexOf(LB); i >= 0; i = w.indexOf(LB, i + 1)) {
     let depth = 0
     let close = -1
+    let nestedComma = false
+    let sequenceSeparator = false
     const commas = []
     for (let j = i + 1; j < w.length && close < 0; j++) {
       if (--budget.characters < 0) throw new RangeError(braceLimit)
@@ -270,7 +274,9 @@ function expandBraces(w, budget, level = 0) {
       else if (w[j] === RB) {
         if (depth === 0) close = j
         else depth--
-      } else if (w[j] === CM && depth === 0) {
+      } else if (w[j] === DOTS && depth === 0 && w[j + 1] !== RB) sequenceSeparator = true
+      else if (w[j] === CM && depth) nestedComma = true
+      else if (w[j] === CM) {
         // One more alternative than commas. Stop storing offsets once the group cannot fit.
         if (commas.length <= budget.words) commas.push(j)
       }
@@ -282,7 +288,14 @@ function expandBraces(w, budget, level = 0) {
       commas.push(close)
       terms = listTerms(w, i + LIST.length, commas)
     } else if (w.startsWith(SEQ, i)) {
-      terms = sequenceTerms(w.slice(i + SEQ.length, close), budget)
+      terms = sequenceTerms(w.slice(i + SEQ.length, close).replaceAll(DOTS, '..'), budget)
+    } else if (sequenceSeparator) {
+      // Bash keeps a malformed sequence intact unless its body is a list.
+      if (!nestedComma) {
+        i = close
+        continue
+      }
+      terms = [w.slice(i + LIST.length, close)]
     } else continue
     const out = []
     for (const term of terms) {
@@ -291,7 +304,7 @@ function expandBraces(w, budget, level = 0) {
     if (out.length) return out
   }
   if (level && --budget.words < 0) throw new RangeError(braceLimit)
-  return [w.replace(/\uE000[sl]?|[\uE001\uE002]/g, ch => BRACE_CHARS[/** @type {keyof typeof BRACE_CHARS} */ (ch[0])])]
+  return [w.replace(/\uE000[sl]?|[\uE001-\uE003]/g, ch => BRACE_CHARS[/** @type {keyof typeof BRACE_CHARS} */ (ch[0])])]
 }
 
 /**
@@ -575,6 +588,9 @@ export function parseCommands(src, depth = 0, budget = braceBudget()) {
       else if (c === '{' && !(word ?? '').endsWith('$')) {
         sequenceBody.lastIndex = i + 1
         append(sequenceBody.test(src) ? SEQ : LIST)
+      } else if (c === '.' && src[i + 1] === '.' && (word ?? '').includes(LB)) {
+        append(DOTS)
+        i++
       } else append(c === ',' ? CM : c === '}' ? RB : c)
       i++
     }
