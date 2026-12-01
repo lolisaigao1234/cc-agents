@@ -1642,6 +1642,7 @@ test('a file written earlier on the line in any form is not read as it was', () 
 
 test('a PR is read as gh reads it: pflag values, booleans, the body file, the base repository', () => {
   for (const command of [
+    'gh pr create -t t -b Closes\\ \\#7{0..0}',
     'gh pr create --dry-run=false -t t -b "Refs #7"',
     "gh pr create -t t -F - -b 'Closes #7' <<'EOF'\nRefs #7\nEOF",
     "gh pr create -t t --body-file=- <<'EOF'\nIntro\n\n    Closes #7\nEOF",
@@ -1664,7 +1665,6 @@ test('a PR is read as gh reads it: pflag values, booleans, the body file, the ba
   for (const command of [
     'gh pr create -t t -b "Closes #7$((0))"',
     'gh pr create -t t -b "Closes #7$[0]"',
-    'gh pr create -t t -b Closes\\ \\#7{0..0}',
     'gh pr create -t t -b "$(true \'() Closes #7\')"',
     'gh $NOPE pr create -t t -b "Refs #7"',
     'gh pr $(echo create) -t t -b "Refs #7"',
