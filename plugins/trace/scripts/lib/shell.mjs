@@ -238,6 +238,14 @@ function* sequenceTerms(body, budget) {
   }
 }
 
+/** @param {string} word @param {number} from @param {number[]} ends */
+function* listTerms(word, from, ends) {
+  for (const end of ends) {
+    yield word.slice(from, end)
+    from = end + 1
+  }
+}
+
 /**
  * The words a word brace-expands to, as bash and zsh expand it
  * (`a{b,c}d` is `abd acd`; `{}` and `{x}` stay as they are).
@@ -268,23 +276,19 @@ function expandBraces(w, budget, level = 0) {
       }
     }
     if (close < 0) continue
-    if (!commas.length) {
-      if (!w.startsWith(SEQ, i)) continue
-      const out = []
-      for (const term of sequenceTerms(w.slice(i + SEQ.length, close), budget)) {
-        out.push(...expandBraces(w.slice(0, i) + term + w.slice(close + 1), budget, level + 1))
-      }
-      if (out.length) return out
-      continue
-    }
-    if (commas.length >= budget.words) throw new RangeError(braceLimit)
+    let terms
+    if (commas.length) {
+      if (commas.length >= budget.words) throw new RangeError(braceLimit)
+      commas.push(close)
+      terms = listTerms(w, i + LIST.length, commas)
+    } else if (w.startsWith(SEQ, i)) {
+      terms = sequenceTerms(w.slice(i + SEQ.length, close), budget)
+    } else continue
     const out = []
-    let from = i + LIST.length
-    for (const k of [...commas, close]) {
-      out.push(...expandBraces(w.slice(0, i) + w.slice(from, k) + w.slice(close + 1), budget, level + 1))
-      from = k + 1
+    for (const term of terms) {
+      out.push(...expandBraces(w.slice(0, i) + term + w.slice(close + 1), budget, level + 1))
     }
-    return out
+    if (out.length) return out
   }
   if (level && --budget.words < 0) throw new RangeError(braceLimit)
   return [w.replace(/\uE000[sl]?|[\uE001\uE002]/g, ch => BRACE_CHARS[/** @type {keyof typeof BRACE_CHARS} */ (ch[0])])]
@@ -343,13 +347,14 @@ export function parseCommands(src, depth = 0, budget = braceBudget()) {
     if (word === null) return
     // An argument ends at a NUL, which $'\0' can write.
     if (word.includes('\0')) word = word.slice(0, word.indexOf('\0'))
-    const expanded = expandBraces(word, budget)
-    if (redirect === 'file' || (redirect === 'dup' && !/^(?:\d+-?|-)$/.test(word))) {
-      files.push(...expanded)
-      if (output) writes.push(...expanded)
+    if (redirect === 'data') herestring = word
+    else {
+      const expanded = expandBraces(word, budget)
+      if (redirect === 'file' || (redirect === 'dup' && !/^(?:\d+-?|-)$/.test(word))) {
+        files.push(...expanded)
+        if (output) writes.push(...expanded)
+      } else if (redirect === null) words.push(...expanded)
     }
-    else if (redirect === 'data') herestring = word
-    else if (redirect === null) words.push(...expanded)
     redirect = null
     word = null
   }
@@ -566,7 +571,8 @@ export function parseCommands(src, depth = 0, budget = braceBudget()) {
       }
     } else {
       // `${...}` is a parameter, not a brace expansion.
-      if (c === '{' && !(word ?? '').endsWith('$')) {
+      if (redirect === 'data') append(c)
+      else if (c === '{' && !(word ?? '').endsWith('$')) {
         sequenceBody.lastIndex = i + 1
         append(sequenceBody.test(src) ? SEQ : LIST)
       } else append(c === ',' ? CM : c === '}' ? RB : c)
