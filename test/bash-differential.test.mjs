@@ -57,7 +57,7 @@ const REPLAY = `replay: TRACE_FUZZ_SEED=${SEED} node --test test/bash-differenti
 // block be skipped, 'refuses' when it can only refuse more than it should.
 
 /**
- * @typedef {{ input: string, bash: string[], plugin: string[] }} SplitExample the arguments of `f <input>`
+ * @typedef {{ input: string, bash: string[], plugin: string[] | RegExp }} SplitExample the arguments of `f <input>`
  * @typedef {{ word: string, name: string, bash: boolean }} GlobExample whether bash, running `cat ./<word>/archive/f` beside a directory `<name>`, reads `<name>/archive/f`; the archive block says the opposite
  * @typedef {'skips' | 'refuses'} Effect
  */
@@ -101,20 +101,11 @@ const SPLIT_KNOWN = {
       { input: 'x{},y}z', bash: ['x}z', 'xyz'], plugin: ['x{},y}z'] },
     ],
   },
-  braceSequence: {
+  sequenceQuoting: {
     issue: 70,
-    effect: 'skips',
-    what: '`{a..c}` and `{1..3}` are not expanded',
-    examples: [
-      { input: '{1..3}', bash: ['1', '2', '3'], plugin: ['{1..3}'] },
-      { input: 'x{c..a}y', bash: ['xcy', 'xby', 'xay'], plugin: ['x{c..a}y'] },
-    ],
-  },
-  braceBudget: {
-    issue: 71,
-    effect: 'skips',
-    what: 'the words of one brace expansion past the 64th are dropped',
-    examples: [{ input: `{a,b}${'{,}'.repeat(6)}`, bash: [...Array(64).fill('a'), ...Array(64).fill('b')], plugin: Array(64).fill('a') }],
+    effect: 'refuses',
+    what: 'the plugin refuses a letter sequence that produces a backslash or backtick',
+    examples: [{ input: 'x{D..z..24}q', bash: ['xDq', 'xq', 'xtq'], plugin: /Brace sequence generates shell quoting syntax/ }],
   },
   trailingBackslash: {
     issue: 72,
@@ -511,6 +502,7 @@ function splitText(r, on) {
       const x = int(24)
       const brace = on('dollarThenBrace') || !rawDollar
       endsDollar = false
+      let factor = 1
       let add
       if (x < 7) add = chars(bare, 2) + pick(bare)
       else if (x < 9) add = pick([...'*?[]!'])
@@ -519,12 +511,8 @@ function splitText(r, on) {
       else if (x < 13 && depth < 2 && brace) {
         const empty = on('emptyBraceWord') || emptyOk || (depth === 0 && /^[a-z0-9]/.test(s))
         const alts = Array.from({ length: pick([1, 2, 2, 2, 3]) }, () => (empty && chance(0.2) ? { text: '', count: 1 } : word(depth + 1, empty)))
-        const n = alts.reduce((sum, a) => sum + a.count, 0)
-        if (count * n > 64 && !on('braceBudget')) add = 'b'
-        else {
-          add = `{${alts.map(a => a.text).join(',')}}`
-          count *= n
-        }
+        factor = alts.reduce((sum, a) => sum + a.count, 0)
+        add = `{${alts.map(a => a.text).join(',')}}`
       } else if (x < 14 && brace) add = pick(['{}', ...(started ? ['#'] : []), ...(on('braceClosedEarly') ? ['{', '}', '}'] : [])])
       else if (x < 16) add = `\\${pick(QUOTED.filter(c => c !== '\n' || depth === 0 || emptyOk))}`
       else if (x < 18) add = sq()
@@ -533,8 +521,17 @@ function splitText(r, on) {
       else if (x < 22) add = `$${dq()}`
       else if (x < 23) add = pick(["''", '""', '$""', ...(started || on('emptyAnsiWord') ? ["$''"] : [])])
       else if (on('carriageReturn') && chance(0.5)) add = '\r'
-      else if (on('braceSequence') && brace && chance(0.5)) add = pick(['{1..3}', '{a..c}', '{1..9..4}', '{08..10}', '{c..a}', '{-1..1}', '{a..c..2}', '{1..3}{x,y}', '{a..3}', '{1..}'])
-      else add = pick(['\v', '\f'])
+      else if (brace && chance(0.5)) {
+        const choices = /** @type {const} */ ([
+          ['{1..3}', 3], ['{a..c}', 3], ['{1..9..4}', 3], ['{08..10}', 3], ['{c..a}', 3],
+          ['{-1..1}', 3], ['{a..c..2}', 2], ['{1..3}{x,y}', 6], ['{a..3}', 1], ['{1..}', 1],
+        ])
+        const choice = pick(choices)
+        add = choice[0]
+        factor = choice[1]
+      } else add = pick(['\v', '\f'])
+      if (count * factor > 512) add = 'b'
+      else count *= factor
       s += add
       if (endsDollar) rawDollar = true
       else if (!/^(?:\$?''|\$?""|\\\n)$/.test(add)) rawDollar = false
@@ -545,7 +542,8 @@ function splitText(r, on) {
   /** @type {string[]} */
   const words = []
   for (let k = int(5); k > 0; k--) {
-    if (on('braceBudget') && chance(0.03)) words.push(pick(['{a,b}'.repeat(7), `x{${Array.from({ length: 66 }, (_, i) => i).join(',')}}`]))
+    if (chance(0.03)) words.push(pick(['{a,b}'.repeat(7), `x{${Array.from({ length: 66 }, (_, i) => i).join(',')}}`]))
+    else if (on('sequenceQuoting') && chance(0.03)) words.push('x{D..z..24}q')
     // A `$` that ends a word is itself.
     else words.push(word(0, false).text + (chance(0.05) ? '$' : ''))
   }
@@ -684,6 +682,66 @@ function inTemp(run) {
   }
 }
 
+test('numeric brace sequences preserve argument order and surrounding text', () => {
+  assert.deepEqual(pluginWords('x{1..3}y tail'), ['x1y', 'x2y', 'x3y', 'tail'])
+})
+
+test('brace sequences use signed steps, endpoint padding, and ASCII letters', () => {
+  assert.deepEqual(pluginWords('{-02..3..2} {3..-1..-2} {A..C..0} x{c..a}y {08..10}'), [
+    '-02', '000', '002', '3', '1', '-1', 'A', 'B', 'C', 'xcy', 'xby', 'xay', '08', '09', '10',
+  ])
+})
+
+test('only an unquoted brace sequence in the original pattern expands', () => {
+  assert.deepEqual(pluginWords(`{1..'2'} {1\\..3} {1""..3} "{a..b}" {{1,2}..3} '{x}'{a..b}`), [
+    '{1..2}', '{1..3}', '{1..3}', '{a..b}', '1..3', '2..3', '{x}a', '{x}b',
+  ])
+})
+
+// Bash releases disagree on these malformed outer groups. #70 uses Bash 5.2.
+test('nested malformed brace sequences preserve Bash 5.2 argument ordering', () => {
+  assert.deepEqual(pluginWords('{{1..2}..3}{x,y}'), ['{{1..2}..3}x', '{{1..2}..3}y'])
+  assert.deepEqual(pluginWords('{{1,2}..3}'), ['1..3', '2..3'])
+})
+
+test('quoted outer separators and overflowing spans agree with Bash', { skip: !BASH }, () => {
+  assert.ok(BASH)
+  const examples = ['{{1..2}".."3}', '{-1..9223372036854775807..9223372036854775807}']
+  assert.deepEqual(examples.map(pluginWords), bashWords(BASH, examples))
+})
+
+test('here-string data preserves braces without consuming the expansion budget', () => {
+  const data = '{1..999999}{left,right}{literal}{something}{Z..a}'
+  const [cmd] = parseCommands(`cat {1..4096} <<< ${data}`)
+  assert.equal(cmd.stdin, data)
+  assert.equal(cmd.args.length, 4096)
+})
+
+test('sequences and lists consume the same parse budget', () => {
+  assert.equal(parseCommands('f {1..2048}{a,b}')[0].args.length, 4096)
+  assert.throws(() => parseCommands('f {1..2048}{a,b}; f {1..1}'), /brace expansion/i)
+  assert.throws(() => parseCommands('f {1..9007199254740993}'), /brace expansion/i)
+})
+
+test('sequence arithmetic preserves large integers and leaves out-of-range operands literal', () => {
+  assert.deepEqual(pluginWords('{9007199254740992..9007199254740994} {1..2..-9223372036854775808}'), [
+    '9007199254740992', '9007199254740993', '9007199254740994', '{1..2..-9223372036854775808}',
+  ])
+})
+
+test('mixed-case letter sequences reject generated shell quoting syntax', () => {
+  assert.deepEqual(pluginWords('{Z..a..7}'), ['Z', 'a'])
+  assert.throws(() => parseCommands('f {Z..a}'), /brace sequence/i)
+})
+
+test('brace expansion keeps arguments after word 64 in order', () => {
+  assert.deepEqual(pluginWords(`{a,b}${'{,}'.repeat(6)} tail`), [...Array(64).fill('a'), ...Array(64).fill('b'), 'tail'])
+})
+
+test('oversized brace expansion rejects the entire parse', () => {
+  assert.throws(() => parseCommands(`f first; f ${'{a,b}'.repeat(20)} tail`), /brace expansion/i)
+})
+
 test(`the splitter reads ${SPLIT_CASES} generated commands' arguments as bash does`, t => {
   if (!BASH) return t.skip(NO_BASH)
   const inTime = deadline()
@@ -707,6 +765,11 @@ for (const [construct, { issue, effect, what, examples }] of Object.entries(SPLI
     if (why) return t.skip(why)
     const bash = bashWords(BASH, examples.map(e => e.input))
     examples.forEach((e, i) => {
+      if (e.plugin instanceof RegExp) {
+        assert.deepEqual(bash[i], e.bash)
+        assert.throws(() => pluginWords(e.input), e.plugin)
+        return
+      }
       const plugin = pluginWords(e.input)
       const input = JSON.stringify(e.input)
       assert.notDeepEqual(plugin, bash[i], `the plugin now reads ${input} as bash does. If #${issue} is fixed, delete SPLIT_KNOWN.${construct}, so that the generator writes this again.`)

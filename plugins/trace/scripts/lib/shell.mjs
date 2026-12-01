@@ -190,40 +190,121 @@ function closingBacktick(src, from) {
 const LB = '\uE000'
 const CM = '\uE001'
 const RB = '\uE002'
-const BRACE_CHARS = { [LB]: '{', [CM]: ',', [RB]: '}' }
+// Mark the opening of a sequence before quote removal or expansion of inner lists.
+const SEQ = LB + 's'
+const LIST = LB + 'l'
+const sequenceBody = /(?:[a-zA-Z0-9.+-]|\\\n)+}/y
+const DOTS = '\uE003'
+const BRACE_CHARS = { [LB]: '{', [CM]: ',', [RB]: '}', [DOTS]: '..' }
+
+// Shared by all brace expansions in a parse, including nested shell text.
+const braceBudget = () => ({ words: 4096, characters: 8 * 1024 * 1024 })
+const braceLimit = 'Brace expansion is too large to check. Split it into smaller commands.'
+
+/** @param {string} text a signed decimal integer or a single ASCII letter */
+function sequenceValue(text) {
+  if (/^[a-z]$/i.test(text)) return BigInt(text.charCodeAt(0))
+  const significant = text.replace(/^([+-]?)0+/, '$1')
+  if (significant.length > 20) return null
+  const value = BigInt(/^[+-]?$/.test(significant) ? '0' : significant)
+  return BigInt.asIntN(64, value) === value ? value : null
+}
+
+/** @param {string} body @param {ReturnType<typeof braceBudget>} budget */
+function* sequenceTerms(body, budget) {
+  const match = /^([+-]?\d+|[a-zA-Z])\.\.([+-]?\d+|[a-zA-Z])(?:\.\.([+-]?\d+))?$/.exec(body)
+  if (!match) return
+  const [, start, end, increment = '1'] = match
+  const letters = /^[a-z]/i.test(start)
+  if (letters !== /^[a-z]/i.test(end)) return
+  const first = sequenceValue(start)
+  const last = sequenceValue(end)
+  const step = sequenceValue(increment)
+  if (first === null || last === null || step === null) return
+  // Bash must negate a negative increment to ascend. LONG_MIN cannot be negated.
+  if (first < last && step === -(1n << 63n)) return
+  const stride = (step < 0n ? -step : step) || 1n
+  const distance = first > last ? first - last : last - first
+  if (distance > (1n << 63n) - 1n) return
+  const count = distance / stride + 1n
+  if (count > budget.words) throw new RangeError(braceLimit)
+  const width = [start, end].some(s => /^-?0\d/.test(s)) ? Math.max(start.length, end.length) : 0
+  if (width * Number(count) > budget.characters) throw new RangeError(braceLimit)
+  const delta = first > last ? -stride : stride
+  for (let i = 0n, value = first; i < count; i++, value += delta) {
+    // Bash processes a generated backslash or backtick again in its word context.
+    if (letters && (value === 92n || value === 96n)) throw new RangeError('Brace sequence generates shell quoting syntax. Split it into separate arguments.')
+    if (letters) yield String.fromCharCode(Number(value))
+    else if (value < 0n) yield '-' + String(-value).padStart(width - 1, '0')
+    else yield String(value).padStart(width, '0')
+  }
+}
+
+/** @param {string} word @param {number} from @param {number[]} ends */
+function* listTerms(word, from, ends) {
+  for (const end of ends) {
+    yield word.slice(from, end)
+    from = end + 1
+  }
+}
 
 /**
  * The words a word brace-expands to, as bash and zsh expand it
  * (`a{b,c}d` is `abd acd`; `{}` and `{x}` stay as they are).
  *
  * @param {string} w a word with its unquoted braces and commas marked
- * @param {{ left: number }} [budget] how many more words it may make
+ * @param {ReturnType<typeof braceBudget>} budget
+ * @param {number} [level] expansion steps along this branch
  * @returns {string[]}
  */
-function expandBraces(w, budget = { left: 64 }) {
+function expandBraces(w, budget, level = 0) {
+  if (level) {
+    budget.characters -= w.length
+    if (level > 128 || budget.characters < 0) throw new RangeError(braceLimit)
+  }
   for (let i = w.indexOf(LB); i >= 0; i = w.indexOf(LB, i + 1)) {
     let depth = 0
     let close = -1
+    let nestedComma = false
+    let sequenceSeparator = false
     const commas = []
     for (let j = i + 1; j < w.length && close < 0; j++) {
+      if (--budget.characters < 0) throw new RangeError(braceLimit)
       if (w[j] === LB) depth++
       else if (w[j] === RB) {
         if (depth === 0) close = j
         else depth--
-      } else if (w[j] === CM && depth === 0) commas.push(j)
+      } else if (w[j] === DOTS && depth === 0 && w[j + 1] !== RB) sequenceSeparator = true
+      else if (w[j] === CM && depth) nestedComma = true
+      else if (w[j] === CM) {
+        // One more alternative than commas. Stop storing offsets once the group cannot fit.
+        if (commas.length <= budget.words) commas.push(j)
+      }
     }
-    if (close < 0 || !commas.length) continue
+    if (close < 0) continue
+    let terms
+    if (commas.length) {
+      if (commas.length >= budget.words) throw new RangeError(braceLimit)
+      commas.push(close)
+      terms = listTerms(w, i + LIST.length, commas)
+    } else if (w.startsWith(SEQ, i)) {
+      terms = sequenceTerms(w.slice(i + SEQ.length, close).replaceAll(DOTS, '..'), budget)
+    } else if (sequenceSeparator) {
+      // Bash keeps a malformed sequence intact unless its body is a list.
+      if (!nestedComma) {
+        i = close
+        continue
+      }
+      terms = [w.slice(i + LIST.length, close)]
+    } else continue
     const out = []
-    let from = i + 1
-    for (const k of [...commas, close]) {
-      if (budget.left <= 0) break
-      out.push(...expandBraces(w.slice(0, i) + w.slice(from, k) + w.slice(close + 1), budget))
-      from = k + 1
+    for (const term of terms) {
+      out.push(...expandBraces(w.slice(0, i) + term + w.slice(close + 1), budget, level + 1))
     }
-    return out
+    if (out.length) return out
   }
-  budget.left--
-  return [w.replace(/[\uE000-\uE002]/g, ch => BRACE_CHARS[/** @type {keyof typeof BRACE_CHARS} */ (ch)])]
+  if (level && --budget.words < 0) throw new RangeError(braceLimit)
+  return [w.replace(/\uE000[sl]?|[\uE001-\uE003]/g, ch => BRACE_CHARS[/** @type {keyof typeof BRACE_CHARS} */ (ch[0])])]
 }
 
 /**
@@ -233,15 +314,16 @@ function expandBraces(w, budget = { left: 64 }) {
  *
  * @param {string} src
  * @param {number} [depth]
+ * @param {ReturnType<typeof braceBudget>} [budget]
  * @returns {SimpleCommand[]}
  */
-export function parseCommands(src, depth = 0) {
+export function parseCommands(src, depth = 0, budget = braceBudget()) {
   /** @type {SimpleCommand[]} */
   const out = []
   if (depth > 6) return out
   /** `here`: it runs in this shell (`eval`), so its `cd` lasts. */
   const nested = (/** @type {string} */ s, here = false) => {
-    for (const c of parseCommands(s, depth + 1)) out.push({ ...c, level: here ? c.level + parens : c.level + 100 * (depth + 1) + parens + 1 })
+    for (const c of parseCommands(s, depth + 1, budget)) out.push({ ...c, level: here ? c.level + parens : c.level + 100 * (depth + 1) + parens + 1 })
   }
   let parens = 0
 
@@ -278,13 +360,14 @@ export function parseCommands(src, depth = 0) {
     if (word === null) return
     // An argument ends at a NUL, which $'\0' can write.
     if (word.includes('\0')) word = word.slice(0, word.indexOf('\0'))
-    const expanded = expandBraces(word)
-    if (redirect === 'file' || (redirect === 'dup' && !/^(?:\d+-?|-)$/.test(word))) {
-      files.push(...expanded)
-      if (output) writes.push(...expanded)
+    if (redirect === 'data') herestring = word
+    else {
+      const expanded = expandBraces(word, budget)
+      if (redirect === 'file' || (redirect === 'dup' && !/^(?:\d+-?|-)$/.test(word))) {
+        files.push(...expanded)
+        if (output) writes.push(...expanded)
+      } else if (redirect === null) words.push(...expanded)
     }
-    else if (redirect === 'data') herestring = word
-    else if (redirect === null) words.push(...expanded)
     redirect = null
     word = null
   }
@@ -501,7 +584,14 @@ export function parseCommands(src, depth = 0) {
       }
     } else {
       // `${...}` is a parameter, not a brace expansion.
-      append(c === '{' && !(word ?? '').endsWith('$') ? LB : c === ',' ? CM : c === '}' ? RB : c)
+      if (redirect === 'data') append(c)
+      else if (c === '{' && !(word ?? '').endsWith('$')) {
+        sequenceBody.lastIndex = i + 1
+        append(sequenceBody.test(src) ? SEQ : LIST)
+      } else if (c === '.' && src[i + 1] === '.' && (word ?? '').includes(LB)) {
+        append(DOTS)
+        i++
+      } else append(c === ',' ? CM : c === '}' ? RB : c)
       i++
     }
   }
