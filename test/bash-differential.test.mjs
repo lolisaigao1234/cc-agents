@@ -101,15 +101,6 @@ const SPLIT_KNOWN = {
       { input: 'x{},y}z', bash: ['x}z', 'xyz'], plugin: ['x{},y}z'] },
     ],
   },
-  braceSequence: {
-    issue: 70,
-    effect: 'skips',
-    what: '`{a..c}` and `{1..3}` are not expanded',
-    examples: [
-      { input: '{1..3}', bash: ['1', '2', '3'], plugin: ['{1..3}'] },
-      { input: 'x{c..a}y', bash: ['xcy', 'xby', 'xay'], plugin: ['x{c..a}y'] },
-    ],
-  },
   trailingBackslash: {
     issue: 72,
     effect: 'skips',
@@ -678,6 +669,39 @@ function inTemp(run) {
     rmSync(root, { recursive: true, force: true })
   }
 }
+
+test('numeric brace sequences preserve argument order and surrounding text', () => {
+  assert.deepEqual(pluginWords('x{1..3}y tail'), ['x1y', 'x2y', 'x3y', 'tail'])
+})
+
+test('brace sequences use signed steps, endpoint padding, and ASCII letters', () => {
+  assert.deepEqual(pluginWords('{-02..3..2} {3..-1..-2} {A..C..0} x{c..a}y {08..10}'), [
+    '-02', '000', '002', '3', '1', '-1', 'A', 'B', 'C', 'xcy', 'xby', 'xay', '08', '09', '10',
+  ])
+})
+
+test('only an unquoted brace sequence in the original pattern expands', () => {
+  assert.deepEqual(pluginWords(`{1..'2'} {1\\..3} {1""..3} "{a..b}" {{1,2}..3} '{x}'{a..b}`), [
+    '{1..2}', '{1..3}', '{1..3}', '{a..b}', '{1..3}', '{2..3}', '{x}a', '{x}b',
+  ])
+})
+
+test('sequences and lists consume the same parse budget', () => {
+  assert.equal(parseCommands('f {1..2048}{a,b}')[0].args.length, 4096)
+  assert.throws(() => parseCommands('f {1..2048}{a,b}; f {1..1}'), /brace expansion/i)
+  assert.throws(() => parseCommands('f {1..9007199254740993}'), /brace expansion/i)
+})
+
+test('sequence arithmetic preserves large integers and leaves out-of-range operands literal', () => {
+  assert.deepEqual(pluginWords('{9007199254740992..9007199254740994} {1..2..-9223372036854775808}'), [
+    '9007199254740992', '9007199254740993', '9007199254740994', '{1..2..-9223372036854775808}',
+  ])
+})
+
+test('mixed-case letter sequences reject generated shell quoting syntax', () => {
+  assert.deepEqual(pluginWords('{Z..a..7}'), ['Z', 'a'])
+  assert.throws(() => parseCommands('f {Z..a}'), /brace sequence/i)
+})
 
 test('brace expansion keeps arguments after word 64 in order', () => {
   assert.deepEqual(pluginWords(`{a,b}${'{,}'.repeat(6)} tail`), [...Array(64).fill('a'), ...Array(64).fill('b'), 'tail'])

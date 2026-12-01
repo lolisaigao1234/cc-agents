@@ -190,11 +190,53 @@ function closingBacktick(src, from) {
 const LB = '\uE000'
 const CM = '\uE001'
 const RB = '\uE002'
+// Mark the opening of a sequence before quote removal or expansion of inner lists.
+const SEQ = LB + 's'
+const LIST = LB + 'l'
+const sequenceBody = /(?:[a-zA-Z0-9.+-]|\\\n)+}/y
 const BRACE_CHARS = { [LB]: '{', [CM]: ',', [RB]: '}' }
 
 // Shared by all brace expansions in a parse, including nested shell text.
 const braceBudget = () => ({ words: 4096, characters: 8 * 1024 * 1024 })
 const braceLimit = 'Brace expansion is too large to check. Split it into smaller commands.'
+
+/** @param {string} text a signed decimal integer or a single ASCII letter */
+function sequenceValue(text) {
+  if (/^[a-z]$/i.test(text)) return BigInt(text.charCodeAt(0))
+  const significant = text.replace(/^([+-]?)0+/, '$1')
+  if (significant.length > 20) return null
+  const value = BigInt(/^[+-]?$/.test(significant) ? '0' : significant)
+  return BigInt.asIntN(64, value) === value ? value : null
+}
+
+/** @param {string} body @param {ReturnType<typeof braceBudget>} budget */
+function* sequenceTerms(body, budget) {
+  const match = /^([+-]?\d+|[a-zA-Z])\.\.([+-]?\d+|[a-zA-Z])(?:\.\.([+-]?\d+))?$/.exec(body)
+  if (!match) return
+  const [, start, end, increment = '1'] = match
+  const letters = /^[a-z]/i.test(start)
+  if (letters !== /^[a-z]/i.test(end)) return
+  const first = sequenceValue(start)
+  const last = sequenceValue(end)
+  const step = sequenceValue(increment)
+  if (first === null || last === null || step === null) return
+  // Bash must negate a negative increment to ascend. LONG_MIN cannot be negated.
+  if (first < last && step === -(1n << 63n)) return
+  const stride = (step < 0n ? -step : step) || 1n
+  const distance = first > last ? first - last : last - first
+  const count = distance / stride + 1n
+  if (count > budget.words) throw new RangeError(braceLimit)
+  const width = [start, end].some(s => /^-?0\d/.test(s)) ? Math.max(start.length, end.length) : 0
+  if (width * Number(count) > budget.characters) throw new RangeError(braceLimit)
+  const delta = first > last ? -stride : stride
+  for (let i = 0n, value = first; i < count; i++, value += delta) {
+    // Bash processes a generated backslash or backtick again in its word context.
+    if (letters && (value === 92n || value === 96n)) throw new RangeError('Brace sequence generates shell quoting syntax. Split it into separate arguments.')
+    if (letters) yield String.fromCharCode(Number(value))
+    else if (value < 0n) yield '-' + String(-value).padStart(width - 1, '0')
+    else yield String(value).padStart(width, '0')
+  }
+}
 
 /**
  * The words a word brace-expands to, as bash and zsh expand it
@@ -225,10 +267,19 @@ function expandBraces(w, budget, level = 0) {
         if (commas.length <= budget.words) commas.push(j)
       }
     }
-    if (close < 0 || !commas.length) continue
+    if (close < 0) continue
+    if (!commas.length) {
+      if (!w.startsWith(SEQ, i)) continue
+      const out = []
+      for (const term of sequenceTerms(w.slice(i + SEQ.length, close), budget)) {
+        out.push(...expandBraces(w.slice(0, i) + term + w.slice(close + 1), budget, level + 1))
+      }
+      if (out.length) return out
+      continue
+    }
     if (commas.length >= budget.words) throw new RangeError(braceLimit)
     const out = []
-    let from = i + 1
+    let from = i + LIST.length
     for (const k of [...commas, close]) {
       out.push(...expandBraces(w.slice(0, i) + w.slice(from, k) + w.slice(close + 1), budget, level + 1))
       from = k + 1
@@ -236,7 +287,7 @@ function expandBraces(w, budget, level = 0) {
     return out
   }
   if (level && --budget.words < 0) throw new RangeError(braceLimit)
-  return [w.replace(/[\uE000-\uE002]/g, ch => BRACE_CHARS[/** @type {keyof typeof BRACE_CHARS} */ (ch)])]
+  return [w.replace(/\uE000[sl]?|[\uE001\uE002]/g, ch => BRACE_CHARS[/** @type {keyof typeof BRACE_CHARS} */ (ch[0])])]
 }
 
 /**
@@ -515,7 +566,10 @@ export function parseCommands(src, depth = 0, budget = braceBudget()) {
       }
     } else {
       // `${...}` is a parameter, not a brace expansion.
-      append(c === '{' && !(word ?? '').endsWith('$') ? LB : c === ',' ? CM : c === '}' ? RB : c)
+      if (c === '{' && !(word ?? '').endsWith('$')) {
+        sequenceBody.lastIndex = i + 1
+        append(sequenceBody.test(src) ? SEQ : LIST)
+      } else append(c === ',' ? CM : c === '}' ? RB : c)
       i++
     }
   }
