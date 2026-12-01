@@ -192,37 +192,50 @@ const CM = '\uE001'
 const RB = '\uE002'
 const BRACE_CHARS = { [LB]: '{', [CM]: ',', [RB]: '}' }
 
+// Shared by all brace expansions in a parse, including nested shell text.
+const braceBudget = () => ({ words: 4096, characters: 8 * 1024 * 1024 })
+const braceLimit = 'Brace expansion is too large to check. Split it into smaller commands.'
+
 /**
  * The words a word brace-expands to, as bash and zsh expand it
  * (`a{b,c}d` is `abd acd`; `{}` and `{x}` stay as they are).
  *
  * @param {string} w a word with its unquoted braces and commas marked
- * @param {{ left: number }} [budget] how many more words it may make
+ * @param {ReturnType<typeof braceBudget>} budget
+ * @param {number} [level] expansion steps along this branch
  * @returns {string[]}
  */
-function expandBraces(w, budget = { left: 64 }) {
+function expandBraces(w, budget, level = 0) {
+  if (level) {
+    budget.characters -= w.length
+    if (level > 128 || budget.characters < 0) throw new RangeError(braceLimit)
+  }
   for (let i = w.indexOf(LB); i >= 0; i = w.indexOf(LB, i + 1)) {
     let depth = 0
     let close = -1
     const commas = []
     for (let j = i + 1; j < w.length && close < 0; j++) {
+      if (--budget.characters < 0) throw new RangeError(braceLimit)
       if (w[j] === LB) depth++
       else if (w[j] === RB) {
         if (depth === 0) close = j
         else depth--
-      } else if (w[j] === CM && depth === 0) commas.push(j)
+      } else if (w[j] === CM && depth === 0) {
+        // One more alternative than commas. Stop storing offsets once the group cannot fit.
+        if (commas.length <= budget.words) commas.push(j)
+      }
     }
     if (close < 0 || !commas.length) continue
+    if (commas.length >= budget.words) throw new RangeError(braceLimit)
     const out = []
     let from = i + 1
     for (const k of [...commas, close]) {
-      if (budget.left <= 0) break
-      out.push(...expandBraces(w.slice(0, i) + w.slice(from, k) + w.slice(close + 1), budget))
+      out.push(...expandBraces(w.slice(0, i) + w.slice(from, k) + w.slice(close + 1), budget, level + 1))
       from = k + 1
     }
     return out
   }
-  budget.left--
+  if (level && --budget.words < 0) throw new RangeError(braceLimit)
   return [w.replace(/[\uE000-\uE002]/g, ch => BRACE_CHARS[/** @type {keyof typeof BRACE_CHARS} */ (ch)])]
 }
 
@@ -233,15 +246,16 @@ function expandBraces(w, budget = { left: 64 }) {
  *
  * @param {string} src
  * @param {number} [depth]
+ * @param {ReturnType<typeof braceBudget>} [budget]
  * @returns {SimpleCommand[]}
  */
-export function parseCommands(src, depth = 0) {
+export function parseCommands(src, depth = 0, budget = braceBudget()) {
   /** @type {SimpleCommand[]} */
   const out = []
   if (depth > 6) return out
   /** `here`: it runs in this shell (`eval`), so its `cd` lasts. */
   const nested = (/** @type {string} */ s, here = false) => {
-    for (const c of parseCommands(s, depth + 1)) out.push({ ...c, level: here ? c.level + parens : c.level + 100 * (depth + 1) + parens + 1 })
+    for (const c of parseCommands(s, depth + 1, budget)) out.push({ ...c, level: here ? c.level + parens : c.level + 100 * (depth + 1) + parens + 1 })
   }
   let parens = 0
 
@@ -278,7 +292,7 @@ export function parseCommands(src, depth = 0) {
     if (word === null) return
     // An argument ends at a NUL, which $'\0' can write.
     if (word.includes('\0')) word = word.slice(0, word.indexOf('\0'))
-    const expanded = expandBraces(word)
+    const expanded = expandBraces(word, budget)
     if (redirect === 'file' || (redirect === 'dup' && !/^(?:\d+-?|-)$/.test(word))) {
       files.push(...expanded)
       if (output) writes.push(...expanded)

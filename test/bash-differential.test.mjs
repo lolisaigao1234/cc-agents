@@ -110,12 +110,6 @@ const SPLIT_KNOWN = {
       { input: 'x{c..a}y', bash: ['xcy', 'xby', 'xay'], plugin: ['x{c..a}y'] },
     ],
   },
-  braceBudget: {
-    issue: 71,
-    effect: 'skips',
-    what: 'the words of one brace expansion past the 64th are dropped',
-    examples: [{ input: `{a,b}${'{,}'.repeat(6)}`, bash: [...Array(64).fill('a'), ...Array(64).fill('b')], plugin: Array(64).fill('a') }],
-  },
   trailingBackslash: {
     issue: 72,
     effect: 'skips',
@@ -520,7 +514,8 @@ function splitText(r, on) {
         const empty = on('emptyBraceWord') || emptyOk || (depth === 0 && /^[a-z0-9]/.test(s))
         const alts = Array.from({ length: pick([1, 2, 2, 2, 3]) }, () => (empty && chance(0.2) ? { text: '', count: 1 } : word(depth + 1, empty)))
         const n = alts.reduce((sum, a) => sum + a.count, 0)
-        if (count * n > 64 && !on('braceBudget')) add = 'b'
+        // Keep the oracle's generated output bounded.
+        if (count * n > 512) add = 'b'
         else {
           add = `{${alts.map(a => a.text).join(',')}}`
           count *= n
@@ -545,7 +540,7 @@ function splitText(r, on) {
   /** @type {string[]} */
   const words = []
   for (let k = int(5); k > 0; k--) {
-    if (on('braceBudget') && chance(0.03)) words.push(pick(['{a,b}'.repeat(7), `x{${Array.from({ length: 66 }, (_, i) => i).join(',')}}`]))
+    if (chance(0.03)) words.push(pick(['{a,b}'.repeat(7), `x{${Array.from({ length: 66 }, (_, i) => i).join(',')}}`]))
     // A `$` that ends a word is itself.
     else words.push(word(0, false).text + (chance(0.05) ? '$' : ''))
   }
@@ -683,6 +678,14 @@ function inTemp(run) {
     rmSync(root, { recursive: true, force: true })
   }
 }
+
+test('brace expansion keeps arguments after word 64 in order', () => {
+  assert.deepEqual(pluginWords(`{a,b}${'{,}'.repeat(6)} tail`), [...Array(64).fill('a'), ...Array(64).fill('b'), 'tail'])
+})
+
+test('oversized brace expansion rejects the entire parse', () => {
+  assert.throws(() => parseCommands(`f first; f ${'{a,b}'.repeat(20)} tail`), /brace expansion/i)
+})
 
 test(`the splitter reads ${SPLIT_CASES} generated commands' arguments as bash does`, t => {
   if (!BASH) return t.skip(NO_BASH)
