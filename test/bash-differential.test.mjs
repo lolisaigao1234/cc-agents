@@ -698,9 +698,15 @@ test('only an unquoted brace sequence in the original pattern expands', () => {
   ])
 })
 
-test('invalid outer sequences and overflowing spans agree with Bash', { skip: !BASH }, () => {
+// Bash releases disagree on these malformed outer groups. #70 uses Bash 5.2.
+test('nested malformed brace sequences preserve Bash 5.2 argument ordering', () => {
+  assert.deepEqual(pluginWords('{{1..2}..3}{x,y}'), ['{{1..2}..3}x', '{{1..2}..3}y'])
+  assert.deepEqual(pluginWords('{{1,2}..3}'), ['1..3', '2..3'])
+})
+
+test('quoted outer separators and overflowing spans agree with Bash', { skip: !BASH }, () => {
   assert.ok(BASH)
-  const examples = ['{{1..2}..3}{x,y}', '{{1,2}..3}', '{{1..2}".."3}', '{-1..9223372036854775807..9223372036854775807}']
+  const examples = ['{{1..2}".."3}', '{-1..9223372036854775807..9223372036854775807}']
   assert.deepEqual(examples.map(pluginWords), bashWords(BASH, examples))
 })
 
